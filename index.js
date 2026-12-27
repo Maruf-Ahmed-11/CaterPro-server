@@ -180,24 +180,73 @@ const getObjectId = (id) => {
 };
 
 // ==========================================
-// 4. JWT TOKEN GENERATION ENDPOINT
+// 4. JWT TOKEN GENERATION & SESSION CHECK
+// Supports HS256 fallback tokens signed with JWT_SECRET
 // ==========================================
+const ALLOWED_ROLES = ['customer', 'manager', 'admin'];
+
 app.post('/jwt', async (req, res) => {
   try {
-    const user = req.body;
+    const email = String(req.body?.email || '').toLowerCase().trim();
+    const name = String(req.body?.name || '').trim();
+    const requestedRole = String(req.body?.role || 'customer').toLowerCase().trim();
+
+    if (!email) {
+      return res.status(400).send({ message: 'Valid email is required to generate token' });
+    }
     if (!process.env.JWT_SECRET) {
       return res.status(500).send({ message: 'JWT_SECRET is not configured on server' });
     }
+
+    // Look up authoritative role from DB when available
+    let role = ALLOWED_ROLES.includes(requestedRole) ? requestedRole : 'customer';
+    let userId = req.body?.id || req.body?.sub || '';
+    if (usersCollection) {
+      const userDoc = await usersCollection.findOne({
+        email: { $regex: new RegExp(`^${escapeRx(email)}$`, 'i') },
+      });
+      if (userDoc) {
+        if (userDoc.role && ALLOWED_ROLES.includes(String(userDoc.role).toLowerCase())) {
+          role = String(userDoc.role).toLowerCase();
+        }
+        userId = String(userDoc._id || userId);
+      }
+    }
+
+    const payload = {
+      sub: userId || email,
+      email,
+      name: name || email.split('@')[0],
+      role,
+    };
+
     const secret = new TextEncoder().encode(process.env.JWT_SECRET);
-    const token = await new SignJWT(user)
+    const token = await new SignJWT(payload)
       .setProtectedHeader({ alg: 'HS256' })
       .setIssuedAt()
-      .setExpirationTime('1d')
+      .setExpirationTime('7d')
       .sign(secret);
 
     res.send({ token });
   } catch (err) {
     res.status(500).send({ message: 'Failed to generate token', error: err.message });
+  }
+});
+
+// Verify active token & return current user role/claims (Secured)
+app.get('/auth/me', verifyToken, async (req, res) => {
+  try {
+    const role = await resolveUserRole(req);
+    res.send({
+      user: {
+        id: req.user?.sub || req.user?.id || '',
+        email: req.user?.email || '',
+        name: req.user?.name || '',
+        role,
+      },
+    });
+  } catch (err) {
+    res.status(500).send({ message: 'Failed to resolve authenticated user', error: err.message });
   }
 });
 
@@ -656,6 +705,72 @@ app.delete('/bookings/:id', verifyToken, verifyCustomer, async (req, res) => {
 // Payment unlocks only after a booking is marked `completed`
 // ==========================================
 
+// Create Stripe Checkout Session for a completed, unpaid booking (Secured: Customer owner)
+app.post('/payments/create-checkout-session', verifyToken, verifyCustomer, async (req, res) => {
+  try {
+    const { bookingId } = req.body;
+    if (!bookingId) {
+      return res.status(400).send({ message: 'bookingId is required' });
+    }
+    if (!stripe) {
+      return res.status(500).send({ message: 'Stripe is not configured on server' });
+    }
+
+    const objId = getObjectId(bookingId);
+    const bookingQuery = objId ? { $or: [{ _id: objId }, { id: bookingId }] } : { _id: bookingId };
+    const booking = await bookingsCollection.findOne(bookingQuery);
+
+    if (!booking) {
+      return res.status(404).send({ message: 'Booking not found' });
+    }
+
+    const currentEmail = (req.user?.email || '').toLowerCase().trim();
+    if (booking.customerEmail?.toLowerCase() !== currentEmail) {
+      return res.status(403).send({ message: 'Forbidden: You can only pay for your own booking' });
+    }
+    if (booking.status !== 'completed') {
+      return res.status(400).send({ message: 'Payment is only available after the booking is marked Completed' });
+    }
+    if (booking.paymentStatus === 'paid') {
+      return res.status(409).send({ message: 'This booking has already been paid' });
+    }
+
+    const unitAmount = Math.round(Number(booking.totalAmount) * 100);
+    if (!unitAmount || unitAmount <= 0) {
+      return res.status(400).send({ message: 'Invalid booking total amount' });
+    }
+
+    const session = await stripe.checkout.sessions.create({
+      mode: 'payment',
+      customer_email: currentEmail,
+      line_items: [
+        {
+          price_data: {
+            currency: 'usd',
+            unit_amount: unitAmount,
+            product_data: {
+              name: booking.packageTitle || 'Catering Booking',
+              description: `${booking.guestCount} guests · ${booking.eventDate}`,
+            },
+          },
+          quantity: 1,
+        },
+      ],
+      metadata: {
+        bookingId: String(booking._id),
+        userEmail: currentEmail,
+        userId: String(req.user?.sub || req.user?.id || ''),
+      },
+      success_url: `${CLIENT_URL}/dashboard/bookings/${booking._id}?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/dashboard/bookings/${booking._id}?payment=cancelled`,
+    });
+
+    res.send({ url: session.url, sessionId: session.id });
+  } catch (err) {
+    res.status(500).send({ message: 'Failed to create checkout session', error: err.message });
+  }
+});
+
 // Verify Stripe Checkout Session & Mark Booking Paid
 app.post('/payments/verify', verifyToken, async (req, res) => {
   try {
@@ -711,6 +826,24 @@ app.post('/payments/verify', verifyToken, async (req, res) => {
     }
 
     const targetBookingId = bookingId || session.metadata?.bookingId || '';
+    if (targetBookingId) {
+      const objId = getObjectId(targetBookingId);
+      const bookingQuery = objId
+        ? { $or: [{ _id: objId }, { id: targetBookingId }] }
+        : { _id: targetBookingId };
+      const booking = await bookingsCollection.findOne(bookingQuery);
+
+      if (!booking) {
+        return res.status(404).send({ message: 'Booking not found' });
+      }
+      if (currentEmail && booking.customerEmail?.toLowerCase() !== currentEmail) {
+        return res.status(403).send({ message: 'Forbidden: Booking does not belong to logged-in user' });
+      }
+      if (booking.status !== 'completed') {
+        return res.status(400).send({ message: 'Booking must be marked Completed before payment verification' });
+      }
+    }
+
     const paymentIntentId =
       typeof session.payment_intent === 'string'
         ? session.payment_intent
