@@ -51,6 +51,15 @@ app.get("/", (req, res) => {
   res.send({ status: "ok", message: "CaterPro server is running fine!" });
 });
 
+app.get("/health", (req, res) => {
+  res.status(200).json({
+    status: "ok",
+    service: "caterpro-server",
+    uptime: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Ensure the database is ready before module routes run.
 app.use(databaseMiddleware);
 
@@ -67,7 +76,16 @@ app.use("/admin", adminRoutes);
 app.use("/ai", aiRoutes);
 
 // ==========================================
-// 4. GLOBAL ERROR HANDLER
+// 4. 404 NOT FOUND HANDLER
+// ==========================================
+app.use((req, res) => {
+  res.status(404).json({
+    error: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// ==========================================
+// 5. GLOBAL ERROR HANDLER
 // ==========================================
 app.use((err, req, res, next) => {
   if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
