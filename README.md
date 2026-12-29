@@ -33,8 +33,8 @@ Configure the following variables in your `.env` file:
 
 ## NPM Scripts
 
-- `npm start` — Run server with `node index.js`
-- `npm run dev` — Run server in watch mode with `node --watch index.js`
+- `npm start` — Run server with `node server.js`
+- `npm run dev` — Run server in watch mode with `nodemon server.js`
 
 ---
 
