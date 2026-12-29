@@ -17,10 +17,7 @@ function getStripe() {
 }
 
 function getClientURL() {
-  return (process.env.CLIENT_URL || "http://localhost:3000").replace(
-    /\/$/,
-    ""
-  );
+  return (process.env.CLIENT_URL || "").replace(/\/$/, "");
 }
 
 export async function createCheckoutSession(req, res) {

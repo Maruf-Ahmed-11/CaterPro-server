@@ -16,9 +16,7 @@ const CLIENT_URL = (process.env.CLIENT_URL || "").replace(/\/$/, "");
 // ==========================================
 // 1. CORS CONFIGURATION
 // ==========================================
-const allowedOrigins = new Set(
-  [CLIENT_URL, "http://localhost:3000"].filter(Boolean)
-);
+const allowedOrigins = new Set([CLIENT_URL].filter(Boolean));
 
 app.use(
   cors({
