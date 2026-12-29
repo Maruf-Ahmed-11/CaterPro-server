@@ -17,10 +17,9 @@ function getStripe() {
 }
 
 function getClientURL() {
-  return (process.env.CLIENT_URL || "http://localhost:3000").replace(
-    /\/$/,
-    ""
-  );
+  return (
+    process.env.CLIENT_URL || "https://cater-r3k7isnd8-mugiwara14.vercel.app"
+  ).replace(/\/$/, "");
 }
 
 export async function createCheckoutSession(req, res) {

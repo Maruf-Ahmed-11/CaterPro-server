@@ -11,7 +11,8 @@ import adminRoutes from "./module/admin/route.js";
 import aiRoutes from "./module/ai/route.js";
 
 const app = express();
-const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(
+const PROD_CLIENT_URL = "https://cater-r3k7isnd8-mugiwara14.vercel.app";
+const CLIENT_URL = (process.env.CLIENT_URL || PROD_CLIENT_URL).replace(
   /\/$/,
   ""
 );
@@ -20,7 +21,7 @@ const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(
 // 1. CORS CONFIGURATION
 // ==========================================
 const allowedOrigins = new Set(
-  [CLIENT_URL, "http://localhost:3000"].filter(Boolean)
+  [CLIENT_URL, PROD_CLIENT_URL, "http://localhost:3000"].filter(Boolean)
 );
 
 app.use(
@@ -30,7 +31,7 @@ app.use(
       const cleanOrigin = origin.replace(/\/$/, "");
       if (
         allowedOrigins.has(cleanOrigin) ||
-        /^https:\/\/caterpro[\w-]*\.vercel\.app$/i.test(cleanOrigin)
+        /^https:\/\/cater[\w-]*\.vercel\.app$/i.test(cleanOrigin)
       ) {
         return callback(null, true);
       }
