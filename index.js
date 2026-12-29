@@ -185,30 +185,26 @@ const getObjectId = (id) => {
 // ==========================================
 const ALLOWED_ROLES = ['customer', 'manager', 'admin'];
 
-app.post('/jwt', async (req, res) => {
+app.post('/jwt', verifyToken, async (req, res) => {
   try {
-    const email = String(req.body?.email || '').toLowerCase().trim();
-    const name = String(req.body?.name || '').trim();
-    const requestedRole = String(req.body?.role || 'customer').toLowerCase().trim();
+    const email = String(req.user?.email || '').toLowerCase().trim();
+    const name = String(req.user?.name || '').trim();
 
     if (!email) {
-      return res.status(400).send({ message: 'Valid email is required to generate token' });
+      return res.status(400).send({ message: 'Valid authenticated email is required' });
     }
     if (!process.env.JWT_SECRET) {
       return res.status(500).send({ message: 'JWT_SECRET is not configured on server' });
     }
 
-    // Look up authoritative role from DB when available
-    let role = ALLOWED_ROLES.includes(requestedRole) ? requestedRole : 'customer';
-    let userId = req.body?.id || req.body?.sub || '';
+    // Always resolve authoritative role strictly from MongoDB (never trust req.body.role)
+    const role = await resolveUserRole(req);
+    let userId = req.user?.sub || req.user?.id || '';
     if (usersCollection) {
       const userDoc = await usersCollection.findOne({
         email: { $regex: new RegExp(`^${escapeRx(email)}$`, 'i') },
       });
       if (userDoc) {
-        if (userDoc.role && ALLOWED_ROLES.includes(String(userDoc.role).toLowerCase())) {
-          role = String(userDoc.role).toLowerCase();
-        }
         userId = String(userDoc._id || userId);
       }
     }
@@ -322,6 +318,12 @@ app.post('/packages', verifyToken, verifyManager, async (req, res) => {
     const minGuests = Number(data.minGuests) || 1;
     const maxGuests = Number(data.maxGuests) || minGuests;
 
+    const reqEmail = (req.user?.email || '').toLowerCase().trim();
+    const assignedManagerEmail =
+      req.userRole === 'admin' && data.managerEmail
+        ? String(data.managerEmail).toLowerCase().trim()
+        : reqEmail;
+
     const doc = {
       ...data,
       title: data.title.trim(),
@@ -333,7 +335,7 @@ app.post('/packages', verifyToken, verifyManager, async (req, res) => {
       menuItems: Array.isArray(data.menuItems) ? data.menuItems : [],
       highlights: Array.isArray(data.highlights) ? data.highlights : [],
       managerName: data.managerName || req.user?.name || 'Catering Manager',
-      managerEmail: (data.managerEmail || req.user?.email || '').toLowerCase().trim(),
+      managerEmail: assignedManagerEmail,
       rating: 0,
       reviewCount: 0,
       isAvailable: data.isAvailable !== undefined ? Boolean(data.isAvailable) : true,
@@ -494,7 +496,10 @@ app.delete('/packages/:id', verifyToken, verifyManager, async (req, res) => {
 app.post('/bookings', verifyToken, async (req, res) => {
   try {
     const data = req.body;
-    const customerEmail = (data.customerEmail || req.user?.email || '').toLowerCase().trim();
+    const customerEmail = (req.user?.email || '').toLowerCase().trim();
+    if (!customerEmail) {
+      return res.status(401).send({ message: 'Authenticated email required' });
+    }
 
     if (!data.packageId || !data.eventDate || !data.eventLocation?.trim()) {
       return res.status(400).send({
@@ -549,15 +554,23 @@ app.post('/bookings', verifyToken, async (req, res) => {
   }
 });
 
-// Count bookings (Secured)
+// Count bookings (Secured: Scoped by role)
 app.get('/bookings/count', verifyToken, async (req, res) => {
   try {
+    const role = await resolveUserRole(req);
+    const reqEmail = (req.user?.email || '').toLowerCase().trim();
     const query = {};
-    if (req.query.customerEmail) {
-      query.customerEmail = { $regex: new RegExp(`^${escapeRx(req.query.customerEmail)}$`, 'i') };
-    }
-    if (req.query.managerEmail) {
-      query.managerEmail = { $regex: new RegExp(`^${escapeRx(req.query.managerEmail)}$`, 'i') };
+    if (role === 'admin') {
+      if (req.query.customerEmail) {
+        query.customerEmail = { $regex: new RegExp(`^${escapeRx(req.query.customerEmail)}$`, 'i') };
+      }
+      if (req.query.managerEmail) {
+        query.managerEmail = { $regex: new RegExp(`^${escapeRx(req.query.managerEmail)}$`, 'i') };
+      }
+    } else if (role === 'manager') {
+      query.managerEmail = { $regex: new RegExp(`^${escapeRx(reqEmail)}$`, 'i') };
+    } else {
+      query.customerEmail = { $regex: new RegExp(`^${escapeRx(reqEmail)}$`, 'i') };
     }
     if (req.query.status) {
       query.status = req.query.status;
@@ -631,7 +644,7 @@ app.get('/bookings/:id', verifyToken, async (req, res) => {
 });
 
 // Update booking status (Secured: Manager owner or Admin)
-const VALID_BOOKING_STATUSES = ['pending', 'confirmed', 'in_progress', 'completed', 'rejected'];
+const VALID_BOOKING_STATUSES = ['pending', 'confirmed', 'preparation', 'in_progress', 'completed', 'rejected', 'cancelled'];
 
 app.patch('/bookings/:id', verifyToken, verifyManager, async (req, res) => {
   try {
@@ -731,7 +744,11 @@ app.post('/payments/create-checkout-session', verifyToken, verifyCustomer, async
     if (booking.status !== 'completed') {
       return res.status(400).send({ message: 'Payment is only available after the booking is marked Completed' });
     }
-    if (booking.paymentStatus === 'paid') {
+    const existingPaid = await paymentsCollection.findOne({
+      bookingId: String(booking._id),
+      paymentStatus: 'paid',
+    });
+    if (booking.paymentStatus === 'paid' || existingPaid) {
       return res.status(409).send({ message: 'This booking has already been paid' });
     }
 
@@ -746,7 +763,7 @@ app.post('/payments/create-checkout-session', verifyToken, verifyCustomer, async
       line_items: [
         {
           price_data: {
-            currency: 'usd',
+            currency: 'bdt',
             unit_amount: unitAmount,
             product_data: {
               name: booking.packageTitle || 'Catering Booking',
@@ -1034,7 +1051,359 @@ app.patch('/admin/users', verifyToken, verifyAdmin, async (req, res) => {
 });
 
 // ==========================================
-// 9. ROOT / HEALTH CHECK & ERROR HANDLING
+// 9. AI CATERING ASSISTANT (GEMINI API)
+// Grounded strictly in actual CaterPro package & category data
+// ==========================================
+const DEFAULT_ASSISTANT_MODEL = 'gemini-3.5-flash-lite';
+
+// Fallback snapshot matching CaterPro client sample-data.ts when DB collections are empty
+const FALLBACK_CATEGORIES = [
+  { name: 'Wedding', description: 'Multi-course banquets, live stations, and white-glove service.' },
+  { name: 'Corporate', description: 'Executive luncheons, summits, and curated coffee breaks.' },
+  { name: 'Birthday', description: 'Vibrant buffets, grazing tables, and artisanal desserts.' },
+  { name: 'Private Dinner', description: 'Chef-led tasting menus for intimate family gatherings.' },
+];
+
+const FALLBACK_PACKAGES = [
+  {
+    _id: 'pkg-midnight-banquet',
+    title: 'Royal Midnight Banquet',
+    category: 'Wedding',
+    pricePerGuest: 28,
+    basePrice: 4200,
+    minGuests: 100,
+    maxGuests: 600,
+    shortDescription: 'A grand five-course reception feast with live carving stations and signature mocktails.',
+    menuItems: [
+      'Smoked Saffron Chicken Skewers',
+      'Crispy Lotus Root & Herb Tartlets',
+      'Slow-Braised Beef Korma with Saffron Pilaf',
+      'Grilled Sea Bass with Lemon-Capers Velouté',
+      'Artisanal Pistachio Baklava & Rose Panna Cotta',
+      'Hibiscus Sparkler & Mint-Cucumber Cooler',
+    ],
+    highlights: [
+      'Dedicated event captain & 1:15 service staff',
+      'Custom linen & ambient table styling',
+      'Live grill & dessert bar setup included',
+      'Dietary alternatives (halal, vegetarian, gluten-free)',
+    ],
+    managerName: 'Nadia Rahman',
+    rating: 4.9,
+    reviewCount: 42,
+    isAvailable: true,
+  },
+  {
+    _id: 'pkg-executive-summit',
+    title: 'Executive Summit Table',
+    category: 'Corporate',
+    pricePerGuest: 19,
+    basePrice: 1140,
+    minGuests: 30,
+    maxGuests: 300,
+    shortDescription: 'Streamlined buffet and artisanal beverage breaks built for conferences and boardrooms.',
+    menuItems: [
+      'Cardamom Croissants & Seasonal Fruit Cups',
+      'Herb-Roasted Chicken Supreme',
+      'Wild Mushroom & Truffle Penne',
+      'Charred Broccoli & Quinoa Power Salad',
+      'Dark Chocolate Espresso Squares',
+      'Single-Origin Pour-Over & Herbal Teas',
+    ],
+    highlights: [
+      'Guaranteed 30-minute early setup window',
+      'Eco-friendly minimalist chaffing & signage',
+      'Zero-disruption silent clearing service',
+      'Clear allergen labeling on every dish',
+    ],
+    managerName: 'Tariq Mahmud',
+    rating: 4.8,
+    reviewCount: 29,
+    isAvailable: true,
+  },
+  {
+    _id: 'pkg-botanical-garden',
+    title: 'Botanical Soirée Spread',
+    category: 'Birthday',
+    pricePerGuest: 22,
+    basePrice: 1100,
+    minGuests: 25,
+    maxGuests: 180,
+    shortDescription: 'Colorful grazing boards, small plates, and hand-piped celebration desserts.',
+    menuItems: [
+      'Artisanal Cheese, Fig & Honeycomb Board',
+      'Crispy Honey-Chili Cauliflower Bites',
+      'Mini Brioche Sliders (Beef & Portobello)',
+      'Garlic Butter Prawn Skewers',
+      'Berry Pavlova & Lavender Cupcakes',
+      'Sparkling Yuzu Lemonade Bar',
+    ],
+    highlights: [
+      'Instagram-ready tiered grazing styling',
+      'Custom cake display riser & floral accents',
+      'Biodegradable designer plates & napkins',
+      'Flexible afternoon or evening service slots',
+    ],
+    managerName: 'Farhana Karim',
+    rating: 4.7,
+    reviewCount: 19,
+    isAvailable: true,
+  },
+  {
+    _id: 'pkg-chefs-tasting',
+    title: "Chef's Twilight Tasting",
+    category: 'Private Dinner',
+    pricePerGuest: 38,
+    basePrice: 760,
+    minGuests: 10,
+    maxGuests: 40,
+    shortDescription: 'An intimate four-course plated dinner prepared on-site by a private chef brigade.',
+    menuItems: [
+      'Roasted Squash Velouté with Crispy Sage',
+      'Pan-Seared Scallops over Pea Purée',
+      'Herb-Crusted Lamb Rack with Jus',
+      'Caramelized Pear & Mascarpone Tart',
+    ],
+    highlights: [
+      'On-site chef & dedicated sommelier-style server',
+      'Full porcelain tableware & glassware included',
+      'Custom printed keepsake menu cards',
+      'Spotless kitchen cleanup before departure',
+    ],
+    managerName: 'Nadia Rahman',
+    rating: 5.0,
+    reviewCount: 15,
+    isAvailable: true,
+  },
+];
+
+async function getCatalogContext() {
+  let packages = [];
+  let categories = [];
+  let source = 'database';
+
+  try {
+    if (packagesCollection) {
+      packages = await packagesCollection.find().toArray();
+    }
+    if (categoriesCollection) {
+      categories = await categoriesCollection.find().toArray();
+    }
+  } catch (err) {
+    console.warn('Could not read catalog from DB for AI assistant:', err.message);
+  }
+
+  if (!packages.length) {
+    packages = FALLBACK_PACKAGES;
+    source = 'catalog_snapshot';
+  }
+  if (!categories.length) {
+    categories = FALLBACK_CATEGORIES;
+  }
+
+  return { packages, categories, source };
+}
+
+function buildSystemInstruction(packages, categories) {
+  const categoryLines = categories
+    .map((c) => `- ${c.name}: ${c.description || 'Catering category'}`)
+    .join('\n');
+
+  const packageLines = packages
+    .map((p) => {
+      const menu = Array.isArray(p.menuItems) ? p.menuItems.join(', ') : 'Not listed';
+      const highlights = Array.isArray(p.highlights) ? p.highlights.join('; ') : 'Not listed';
+      const availability = p.isAvailable === false ? 'Currently Booked Out / Unavailable' : 'Available';
+      return [
+        `ID: ${p._id}`,
+        `Title: ${p.title}`,
+        `Category: ${p.category}`,
+        `Price: $${p.pricePerGuest} USD per guest (Min Guests: ${p.minGuests}, Max Guests: ${p.maxGuests}, Base Price at min guests: $${p.basePrice ?? p.pricePerGuest * p.minGuests})`,
+        `Availability: ${availability}`,
+        `Manager: ${p.managerName || 'CaterPro Manager'}`,
+        `Rating: ${p.rating ?? 0}/5 (${p.reviewCount ?? 0} reviews)`,
+        `Summary: ${p.shortDescription || ''}`,
+        `Menu Items: ${menu}`,
+        `Highlights: ${highlights}`,
+      ].join(' | ');
+    })
+    .join('\n');
+
+  return `You are **CaterPro Assistant**, a friendly, knowledgeable, and concise AI catering concierge for the **CaterPro** platform.
+
+STRICT GROUNDING RULES:
+1. Recommend ONLY packages listed in "AVAILABLE PLATFORM PACKAGES" below. NEVER invent package names, prices, discounts, guest limits, menu items, or availability.
+2. Always state exact per-guest prices in USD ($), exact min/max guest ranges, and exact availability as listed below.
+3. When a customer provides a guest count, calculate the estimated total strictly as (pricePerGuest × guestCount). If the guest count is outside a package's minGuests–maxGuests range, clearly point that out.
+4. If a customer specifies a budget in BDT (or another currency), explain transparently that platform packages are priced in USD, give a rough approximate conversion note if helpful (clearly labeled "approximate"), and honestly tell them whether the package fits their budget or suggest the closest lower-cost option from the catalog.
+5. You may suggest thoughtful menu combinations using the actual included dishes and note available dietary alternatives when listed in highlights.
+6. If a user asks about something unrelated to catering, events, menus, pricing, bookings, payments, or CaterPro services, politely guide the conversation back to how you can help with CaterPro.
+
+PLATFORM BOOKING & PAYMENT FAQ:
+- Booking process: Browse packages on /services, open a package, fill in event date, location, guest count, and optional dietary/special requirements, then submit a booking request (status starts as "pending").
+- Upfront payment: NO upfront payment is required to submit a booking request.
+- Workflow: Pending → Catering Manager reviews & Confirms (or Rejects) → In Progress → Completed.
+- Payment: Secure Stripe Checkout unlocks ONLY AFTER the Catering Manager marks the event as "Completed".
+- Reviews: Customers can submit a verified review and star rating after their booking payment is marked "Paid".
+- Roles: Customer (browse, book, pay, review), Catering Manager (manage packages, accept/reject/complete bookings), Admin (monitor users, categories, packages, and platform bookings).
+
+SERVICE CATEGORIES:
+${categoryLines}
+
+AVAILABLE PLATFORM PACKAGES:
+${packageLines}
+
+RESPONSE STYLE:
+- Be warm, clear, and well-structured with short paragraphs or concise bullet points.
+- Highlight package titles in **bold** and include the calculated total price when guest count is given.
+- Keep responses focused and easy to read inside a chat window (aim for under ~220 words unless detailed comparison is requested).`;
+}
+
+app.post('/ai/chat', async (req, res) => {
+  try {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      return res.status(503).send({
+        message: 'AI Assistant is not configured yet. Please add GEMINI_API_KEY on the server.',
+      });
+    }
+
+    const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
+    const fallbackPrompt = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+
+    const normalized = rawMessages
+      .map((m) => ({
+        role: m?.role === 'assistant' || m?.role === 'model' ? 'model' : 'user',
+        text: String(m?.text ?? m?.content ?? '').trim(),
+      }))
+      .filter((m) => m.text.length > 0)
+      .slice(-12);
+
+    if (!normalized.length && fallbackPrompt) {
+      normalized.push({ role: 'user', text: fallbackPrompt });
+    }
+
+    if (!normalized.length) {
+      return res.status(400).send({ message: 'Please provide a message for CaterPro Assistant.' });
+    }
+
+    // Gemini expects contents to start with a user turn
+    while (normalized.length > 0 && normalized[0].role !== 'user') {
+      normalized.shift();
+    }
+    if (!normalized.length) {
+      return res.status(400).send({ message: 'Conversation must include a user message.' });
+    }
+
+    const { packages, categories, source } = await getCatalogContext();
+    const primaryModel = process.env.GEMINI_AI_MODEL?.trim() || DEFAULT_ASSISTANT_MODEL;
+    const candidateModels = Array.from(
+      new Set([primaryModel, 'gemini-flash-lite-latest', 'gemini-3.5-flash'])
+    );
+
+    const geminiPayload = {
+      systemInstruction: {
+        parts: [{ text: buildSystemInstruction(packages, categories) }],
+      },
+      contents: normalized.map((m) => ({
+        role: m.role,
+        parts: [{ text: m.text }],
+      })),
+      generationConfig: {
+        temperature: 0.4,
+        maxOutputTokens: 700,
+      },
+    };
+
+    let usedModel = primaryModel;
+    let geminiRes = null;
+    let geminiData = {};
+
+    for (const candidate of candidateModels) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidate)}:generateContent`;
+      const attemptRes = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(geminiPayload),
+      });
+      const attemptData = await attemptRes.json().catch(() => ({}));
+
+      if (attemptRes.ok) {
+        usedModel = candidate;
+        geminiRes = attemptRes;
+        geminiData = attemptData;
+        break;
+      }
+
+      geminiRes = attemptRes;
+      geminiData = attemptData;
+
+      // Retry next fallback model only for transient demand/availability/rate-limit errors
+      const retryable = [404, 429, 500, 503].includes(attemptRes.status);
+      if (!retryable) break;
+      console.warn(`Gemini model ${candidate} returned ${attemptRes.status}, trying fallback...`);
+    }
+
+    if (!geminiRes || !geminiRes.ok) {
+      const apiMessage = geminiData?.error?.message || `Gemini API returned status ${geminiRes?.status || 502}`;
+      console.error('Gemini API error:', geminiRes?.status, apiMessage);
+
+      if (geminiRes?.status === 429) {
+        return res.status(429).send({
+          message: 'CaterPro Assistant is receiving too many requests right now. Please try again in a moment.',
+        });
+      }
+
+      return res.status(502).send({
+        message: 'CaterPro Assistant could not generate a response right now. Please try again.',
+        error: apiMessage,
+      });
+    }
+
+    const reply =
+      geminiData?.candidates?.[0]?.content?.parts
+        ?.map((part) => part?.text || '')
+        .join('')
+        .trim() || '';
+
+    if (!reply) {
+      return res.status(502).send({
+        message: 'CaterPro Assistant returned an empty response. Please rephrase your question.',
+      });
+    }
+
+    // Match any referenced catalog packages so the UI can link directly to them
+    const replyLower = reply.toLowerCase();
+    const recommendations = packages
+      .filter((p) => p.title && replyLower.includes(String(p.title).toLowerCase()))
+      .slice(0, 3)
+      .map((p) => ({
+        _id: String(p._id),
+        title: p.title,
+        category: p.category,
+        pricePerGuest: p.pricePerGuest,
+      }));
+
+    res.send({
+      reply,
+      model: usedModel,
+      source,
+      recommendations,
+    });
+  } catch (err) {
+    console.error('AI chat endpoint error:', err);
+    res.status(500).send({
+      message: 'Something went wrong while contacting CaterPro Assistant.',
+      error: err.message,
+    });
+  }
+});
+
+// ==========================================
+// 10. ROOT / HEALTH CHECK & ERROR HANDLING
 // ==========================================
 app.get('/', (req, res) => {
   res.send({ status: 'ok', message: 'CaterPro server is running fine!' });
